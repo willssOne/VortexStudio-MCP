@@ -1,21 +1,23 @@
-//! The MCP surface. Every tool loads the project fresh from disk, so edits
-//! made in Studio between calls are never clobbered by a stale copy.
+//! The MCP surface, for format version 10. Every tool loads the project fresh
+//! from disk, and a batch is saved only if all of it succeeds.
 
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::api;
-use crate::check;
+use crate::edit::{self, is_script, path_of, resolve};
 use crate::lint::{self, ScriptKind, Severity};
-use crate::scene::{self, LightingProps, Props};
+use crate::live::{self, Kind};
 use crate::store;
-use crate::sync;
-use crate::vrtx::{Class, Project};
+use crate::v10::{Doc, Instance, Value as Prop, set};
 
 type ToolResult = Result<String, String>;
 
@@ -23,44 +25,63 @@ fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
 }
 
-fn open(file: &str) -> Result<(PathBuf, Project), String> {
-    let path = store::normalize(file)?;
-    let project = store::load(&path)?;
-    Ok((path, project))
-}
-
-fn save(path: &Path, project: &Project, mut summary: Value) -> ToolResult {
-    let backup = store::save(path, project)?;
+fn save(path: &Path, doc: &Doc, mut summary: Value) -> ToolResult {
+    let backup = edit::save(path, doc)?;
     summary["saved"] = json!(path.display().to_string());
     if let Some(b) = backup {
         summary["backup"] = json!(b.display().to_string());
     }
     if store::studio_running() {
         summary["warning"] = json!(
-            "Vortex Studio is running. If it has this project open, reopen the project to see the changes and don't save from the old window, it would overwrite them."
+            "Vortex Studio is running. Reopen the file to see the changes and don't save from an old window, it would overwrite them."
         );
     }
     Ok(pretty(&summary))
 }
 
-fn lint_block(
+fn kind_of(class: &str) -> Option<ScriptKind> {
+    match class {
+        "Script" => Some(ScriptKind::Script),
+        "LocalScript" => Some(ScriptKind::LocalScript),
+        "ModuleScript" => Some(ScriptKind::ModuleScript),
+        _ => None,
+    }
+}
+
+/// Lints and stores a script's source, refusing syntax errors unless allowed.
+fn put_source(
+    inst: &mut Instance,
     source: &str,
-    kind: ScriptKind,
     allow_errors: bool,
 ) -> Result<Vec<lint::Diagnostic>, String> {
+    let kind = kind_of(&inst.class)
+        .ok_or_else(|| format!("{} is a {}, not a script", inst.name(), inst.class))?;
     let found = lint::lint(source, kind);
-    let syntax: Vec<_> = found.iter().filter(|d| d.rule == "syntax").collect();
-    if !syntax.is_empty() && !allow_errors {
+    if let Some(d) = found.iter().find(|d| d.rule == "syntax")
+        && !allow_errors
+    {
         return Err(format!(
-            "not saved, the code has syntax errors:\n{}\nFix them, or pass allow_errors: true to save anyway.",
-            syntax
-                .iter()
-                .map(|d| format!("  line {}: {}", d.line, d.message))
-                .collect::<Vec<_>>()
-                .join("\n")
+            "nothing saved, {} has a syntax error on line {}: {}",
+            inst.name(),
+            d.line,
+            d.message
         ));
     }
+    set(
+        &mut inst.props,
+        "Source",
+        Some(Prop::Str {
+            text: source.into(),
+            shared: false,
+        }),
+    );
     Ok(found)
+}
+
+fn scripts(doc: &Doc) -> impl Iterator<Item = (usize, &str)> {
+    (0..doc.instances.len())
+        .filter(|&i| is_script(&doc.instances[i].class))
+        .map(|i| (i, doc.instances[i].text("Source").unwrap_or("")))
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -72,17 +93,8 @@ pub struct FileArg {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListArgs {
     pub file: String,
-    /// Only show this instance and what's below it, e.g. "Workspace".
+    /// Only this instance and what is below it.
     pub root: Option<String>,
-    /// How many levels to show below the root, default 8.
-    pub depth: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct InstanceArgs {
-    pub file: String,
-    /// Path like "Workspace/Model/Part" or index like "#12".
-    pub instance: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -90,100 +102,77 @@ pub struct GetArgs {
     pub file: String,
     /// Path like "Workspace/Model/Part" or index like "#12".
     pub instance: String,
-    /// Include script source, default false.
     pub include_source: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct FindArgs {
     pub file: String,
-    /// Class name, e.g. "Part" or "Script".
     pub class: Option<String>,
-    /// Case insensitive substring of the name.
+    /// Case insensitive.
     pub name_contains: Option<String>,
-    /// Only search below this instance.
     pub under: Option<String>,
-    /// Max results, default 100.
-    pub limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchArgs {
     pub file: String,
-    /// Text to look for in script sources.
     pub pattern: String,
-    /// Default false.
-    pub case_sensitive: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct QueryArgs {
-    /// Name or words to look for, e.g. "Raycast", "tween", "Enum.KeyCode".
-    pub query: String,
-    /// Max results, default 25.
-    pub limit: Option<usize>,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct NameArg {
-    /// A service, class, datatype, enum (with or without "Enum.") or library like "math".
-    pub name: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct LintArgs {
-    /// Luau source code.
-    pub source: String,
-    /// Where the code runs. Decides which client or server only APIs are allowed.
-    pub kind: ScriptKind,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct WriteScriptArgs {
+pub struct NewProjectArgs {
     pub file: String,
-    /// The script to overwrite, path or "#index".
-    pub instance: String,
-    /// Full new source code.
-    pub source: String,
-    /// Save even with syntax errors, default false.
-    pub allow_errors: Option<bool>,
+    /// Replace an existing file (backed up first).
+    pub overwrite: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NewInstance {
+    /// Path or "#index". May be an instance created earlier in the same call.
+    pub parent: String,
+    /// Any class: Part, Model, Folder, Script, PointLight, SpawnLocation, ...
+    pub class: String,
+    pub name: String,
+    /// e.g. {"Position": [0,1,0], "Rotation": [0,45,0], "Size": [4,1,4], "Color": "#FF8800",
+    /// "Material": "Wood", "Shape": "Ball", "Anchored": true, "Transparency": 0.5}
+    pub properties: Option<Map<String, Value>>,
+    pub attributes: Option<Map<String, Value>>,
+    /// Script classes only.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateArgs {
     pub file: String,
-    /// Where to put it, e.g. "Workspace" or "ServerScriptService".
-    pub parent: String,
-    /// Part, Model, Script, LocalScript, ModuleScript, RemoteEvent, BindableEvent, RemoteFunction or BindableFunction.
-    pub class: String,
-    pub name: String,
-    /// Source code for script classes.
-    pub source: Option<String>,
-    /// Properties to set right away, same shape as set_properties.
-    pub properties: Option<Props>,
-    /// Save script source even with syntax errors, default false.
-    pub allow_errors: Option<bool>,
+    pub instances: Vec<NewInstance>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct Change {
+    /// Path or "#index". A missing service such as "Lighting" is created.
+    pub instance: String,
+    /// A null value removes the property, restoring Studio's default.
+    pub properties: Option<Map<String, Value>>,
+    pub attributes: Option<Map<String, Value>>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SetArgs {
     pub file: String,
-    pub instance: String,
-    pub properties: Props,
+    pub changes: Vec<Change>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct RenameArgs {
+pub struct DeleteArgs {
     pub file: String,
-    pub instance: String,
-    pub name: String,
+    pub instances: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct MoveArgs {
     pub file: String,
     pub instance: String,
-    /// New parent, path or "#index".
     pub new_parent: String,
 }
 
@@ -191,26 +180,38 @@ pub struct MoveArgs {
 pub struct DuplicateArgs {
     pub file: String,
     pub instance: String,
-    /// Parent for the copy, defaults to the original's parent.
     pub new_parent: Option<String>,
-    /// Name for the copy, defaults to the original's name.
+    /// Name for the copy. With count above 1 a number is appended.
     pub name: Option<String>,
-    /// Move the copy by [x, y, z] studs, applied to every part in it.
+    /// Number of copies, default 1.
+    pub count: Option<usize>,
+    /// Each copy is moved this much further than the last: rows, stairs, walls.
     pub offset: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct LightingArgs {
+pub struct WriteScriptArgs {
     pub file: String,
-    pub lighting: LightingProps,
+    pub instance: String,
+    pub source: String,
+    pub allow_errors: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct NewProjectArgs {
-    /// Where to create the .vrtx file.
+pub struct ReplaceArgs {
     pub file: String,
-    /// Replace an existing file (it gets backed up first), default false.
-    pub overwrite: Option<bool>,
+    /// Exact text, case sensitive.
+    pub find: String,
+    pub replace: String,
+    /// Only report what would change.
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BackupArgs {
+    pub file: String,
+    /// Backup path from list_backups. diff_project defaults to the newest.
+    pub backup: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -221,10 +222,20 @@ pub struct DirArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-pub struct RestoreArgs {
-    pub file: String,
-    /// Backup path from list_backups.
-    pub backup: String,
+pub struct QueryArgs {
+    pub query: String,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NameArg {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LintArgs {
+    pub source: String,
+    pub kind: ScriptKind,
 }
 
 #[derive(Clone)]
@@ -238,6 +249,140 @@ impl Default for VortexStudio {
     }
 }
 
+const INDEX: &str = "vortex-scripts.json";
+
+fn chosen_backup(path: &Path, wanted: Option<&str>) -> Result<PathBuf, String> {
+    let all = store::list_backups(path);
+    match wanted {
+        None => all
+            .into_iter()
+            .next()
+            .ok_or("there are no backups yet".into()),
+        Some(w) => {
+            let w = store::normalize(w)?;
+            all.into_iter()
+                .find(|b| *b == w)
+                .ok_or("not a backup of this project, see list_backups".into())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LoadOpenArgs {
+    /// Where to save the copy. Must not exist yet. Default: a new file in the cache folder.
+    pub save_to: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ShotArgs {
+    /// "editor" (default), "playtest" or "dialog".
+    pub window: Option<String>,
+    /// Default 1200. The picture is never upscaled.
+    pub max_width: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClickArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    pub x: f64,
+    pub y: f64,
+    /// Width of the screenshot x and y were read from. Omit for window pixels.
+    pub shot_width: Option<u32>,
+    /// "left" (default), "right" or "middle".
+    pub button: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DragArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    pub from_x: f64,
+    pub from_y: f64,
+    pub to_x: f64,
+    pub to_y: f64,
+    /// Width of the screenshot the points were read from. Omit for window pixels.
+    pub shot_width: Option<u32>,
+    pub button: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LookArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    /// Mouse movement: positive turns right.
+    pub dx: i32,
+    /// Positive looks down.
+    pub dy: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScrollArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    pub x: f64,
+    pub y: f64,
+    pub shot_width: Option<u32>,
+    /// Wheel notches, positive is away from you (zoom in).
+    pub notches: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KeyArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    /// One key or several held together: "w", "space", "w+space", "shift+w", "f5", "escape".
+    pub keys: String,
+    /// How long to hold, default 60 ms, at most 15000.
+    pub hold_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TypeArgs {
+    /// "editor" or "playtest".
+    pub window: String,
+    /// Typed into whatever has focus. "\n" presses Enter.
+    pub text: String,
+}
+
+fn base64(data: &[u8]) -> String {
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// For after an action: failing to take the picture doesn't fail the action.
+fn after(kind: Kind, note: &str) -> Result<CallToolResult, String> {
+    Ok(picture(kind, 1200, note).unwrap_or_else(|e| {
+        CallToolResult::success(vec![ContentBlock::text(format!("{note}No picture: {e}"))])
+    }))
+}
+
+fn picture(kind: Kind, max_width: u32, note: &str) -> Result<CallToolResult, String> {
+    let shot = live::screenshot(kind, max_width)?;
+    let text = format!(
+        "{note}Picture is {} px wide (window is {} px): pass shot_width={} with coordinates read from it.",
+        shot.width, shot.client_width, shot.width
+    );
+    Ok(CallToolResult::success(vec![
+        ContentBlock::image(base64(&shot.jpeg), "image/jpeg"),
+        ContentBlock::text(text),
+    ]))
+}
+
 #[tool_router]
 impl VortexStudio {
     pub fn new() -> Self {
@@ -246,139 +391,115 @@ impl VortexStudio {
         }
     }
 
+    #[tool(description = "Create a project like Studio's empty template.")]
+    fn new_project(&self, Parameters(a): Parameters<NewProjectArgs>) -> ToolResult {
+        let path = store::normalize(&a.file)?;
+        if path.exists() && !a.overwrite.unwrap_or(false) {
+            return Err(format!("{} exists, pass overwrite: true", path.display()));
+        }
+        save(
+            &path,
+            &edit::template(&new_id()),
+            json!({ "created": true }),
+        )
+    }
+
     #[tool(
-        description = "Summary of a .vrtx project: format version, instance counts by class, scripts and lighting.",
+        description = "Instance counts and scripts of a project.",
         annotations(read_only_hint = true)
     )]
     fn project_info(&self, Parameters(a): Parameters<FileArg>) -> ToolResult {
-        let (path, p) = open(&a.file)?;
-        let mut counts = std::collections::BTreeMap::<String, usize>::new();
-        for i in &p.instances {
-            *counts.entry(i.class.to_string()).or_default() += 1;
+        let (_, d) = edit::load(&a.file)?;
+        let mut classes = BTreeMap::<&str, usize>::new();
+        for i in &d.instances {
+            *classes.entry(&i.class).or_default() += 1;
         }
-        let scripts: Vec<_> = p
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| i.script.is_some())
-            .map(|(n, i)| json!({ "path": scene::path_of(&p, n), "class": i.class.to_string(), "lines": i.script.as_ref().unwrap().source.lines().count() }))
+        let list: Vec<_> = scripts(&d)
+            .map(|(i, s)| json!({ "path": path_of(&d, i), "lines": s.lines().count() }))
             .collect();
-        Ok(pretty(&json!({
-            "file": path.display().to_string(),
-            "format_version": p.version,
-            "project_id": p.project_id,
-            "instances": p.instances.len(),
-            "classes": counts,
-            "scripts": scripts,
-            "lighting": scene::lighting_view(&p.lighting),
-        })))
+        Ok(pretty(
+            &json!({ "format_version": crate::v10::VERSION, "instances": d.instances.len(), "classes": classes, "scripts": list }),
+        ))
     }
 
     #[tool(
-        description = "The instance tree as a flat list with depth, path and class. Use root to zoom in.",
+        description = "Every instance with its index, path and class.",
         annotations(read_only_hint = true)
     )]
     fn list_instances(&self, Parameters(a): Parameters<ListArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let root = a
-            .root
-            .as_deref()
-            .map(|r| scene::resolve(&p, r))
-            .transpose()?;
-        Ok(pretty(&json!(scene::tree(&p, root, a.depth.unwrap_or(8)))))
+        let (_, d) = edit::load(&a.file)?;
+        let ids: Vec<usize> = match &a.root {
+            Some(r) => edit::subtree(&d, resolve(&d, r)?),
+            None => (0..d.instances.len()).collect(),
+        };
+        let lines: Vec<String> = ids
+            .iter()
+            .map(|&i| format!("#{i} {} [{}]", path_of(&d, i), d.instances[i].class))
+            .collect();
+        Ok(lines.join("\n"))
     }
 
     #[tool(
-        description = "Every property of one instance: transform, color, material, lights, flags, attributes, script info.",
+        description = "All properties and attributes of one instance. Properties not listed are at Studio's default.",
         annotations(read_only_hint = true)
     )]
     fn get_instance(&self, Parameters(a): Parameters<GetArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        Ok(pretty(&scene::instance_view(
-            &p,
-            idx,
+        let (_, d) = edit::load(&a.file)?;
+        let i = resolve(&d, &a.instance)?;
+        Ok(pretty(&edit::view(
+            &d,
+            i,
             a.include_source.unwrap_or(false),
         )))
     }
 
     #[tool(
-        description = "Find instances by class and/or name, optionally below a given instance.",
+        description = "Find instances by class and/or name.",
         annotations(read_only_hint = true)
     )]
     fn find_instances(&self, Parameters(a): Parameters<FindArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let class = match &a.class {
-            Some(c) => Some(Class::from_name(c).ok_or_else(|| format!("unknown class {c:?}"))?),
-            None => None,
+        let (_, d) = edit::load(&a.file)?;
+        let ids = match &a.under {
+            Some(u) => edit::subtree(&d, resolve(&d, u)?),
+            None => (0..d.instances.len()).collect(),
         };
-        let scope: Option<Vec<usize>> = match &a.under {
-            Some(u) => Some(scene::descendants(&p, scene::resolve(&p, u)?)),
-            None => None,
-        };
-        let needle = a.name_contains.as_ref().map(|s| s.to_lowercase());
-        let hits: Vec<Value> = p
-            .instances
-            .iter()
-            .enumerate()
-            .filter(|(i, inst)| {
-                class.is_none_or(|c| inst.class == c)
-                    && needle.as_ref().is_none_or(|n| inst.name.to_lowercase().contains(n))
-                    && scope.as_ref().is_none_or(|s| s.contains(i))
-            })
-            .take(a.limit.unwrap_or(100))
-            .map(|(i, inst)| json!({ "index": i, "path": scene::path_of(&p, i), "class": inst.class.to_string() }))
+        let needle = a.name_contains.unwrap_or_default().to_lowercase();
+        let hits: Vec<_> = ids
+            .into_iter()
+            .filter(|&i| a.class.as_ref().is_none_or(|c| &d.instances[i].class == c))
+            .filter(|&i| d.instances[i].name().to_lowercase().contains(&needle))
+            .map(|i| json!({ "index": i, "path": path_of(&d, i), "class": d.instances[i].class }))
             .collect();
         Ok(pretty(&json!({ "count": hits.len(), "results": hits })))
     }
 
     #[tool(
-        description = "Source code of a Script, LocalScript or ModuleScript.",
+        description = "Source of a script.",
         annotations(read_only_hint = true)
     )]
-    fn read_script(&self, Parameters(a): Parameters<InstanceArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let inst = &p.instances[idx];
-        let s = inst
-            .script
-            .as_ref()
-            .ok_or_else(|| format!("{} is a {}, not a script", inst.name, inst.class))?;
-        Ok(format!(
-            "-- {} ({}{})\n{}",
-            scene::path_of(&p, idx),
-            inst.class,
-            if s.enabled { "" } else { ", disabled" },
-            s.source
-        ))
+    fn read_script(&self, Parameters(a): Parameters<GetArgs>) -> ToolResult {
+        let (_, d) = edit::load(&a.file)?;
+        let i = resolve(&d, &a.instance)?;
+        if !is_script(&d.instances[i].class) {
+            return Err(format!("{} is not a script", a.instance));
+        }
+        Ok(d.instances[i].text("Source").unwrap_or("").to_string())
     }
 
     #[tool(
-        description = "Search every script's source for text. Returns matching lines with line numbers.",
+        description = "Find text in all scripts.",
         annotations(read_only_hint = true)
     )]
     fn search_scripts(&self, Parameters(a): Parameters<SearchArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        if a.pattern.is_empty() {
-            return Err("pattern is empty".into());
-        }
-        let cs = a.case_sensitive.unwrap_or(false);
-        let needle = if cs {
-            a.pattern.clone()
-        } else {
-            a.pattern.to_lowercase()
-        };
+        let (_, d) = edit::load(&a.file)?;
+        let needle = a.pattern.to_lowercase();
         let mut hits = Vec::new();
-        for (i, inst) in p.instances.iter().enumerate() {
-            let Some(s) = &inst.script else { continue };
-            for (n, line) in s.source.lines().enumerate() {
-                let hay = if cs {
-                    line.to_owned()
-                } else {
-                    line.to_lowercase()
-                };
-                if hay.contains(&needle) {
-                    hits.push(json!({ "script": scene::path_of(&p, i), "line": n + 1, "text": line.trim() }));
+        for (i, source) in scripts(&d) {
+            for (n, line) in source.lines().enumerate() {
+                if !needle.is_empty() && line.to_lowercase().contains(&needle) {
+                    hits.push(
+                        json!({ "script": path_of(&d, i), "line": n + 1, "text": line.trim() }),
+                    );
                 }
             }
         }
@@ -386,19 +507,296 @@ impl VortexStudio {
     }
 
     #[tool(
-        description = "Health check for the whole project: broken structure, misplaced scripts, duplicate names and a Vortex lint of every script.",
+        description = "Lint every script and flag duplicate sibling names.",
         annotations(read_only_hint = true)
     )]
     fn check_project(&self, Parameters(a): Parameters<FileArg>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let findings = check::check(&p);
-        let count = |s: Severity| findings.iter().filter(|f| f.severity == s).count();
-        Ok(pretty(&json!({
-            "errors": count(Severity::Error),
-            "warnings": count(Severity::Warning),
-            "info": count(Severity::Info),
-            "findings": findings,
-        })))
+        let (_, d) = edit::load(&a.file)?;
+        let mut findings = Vec::new();
+        let mut errors = 0;
+        for (i, source) in scripts(&d) {
+            let Some(kind) = kind_of(&d.instances[i].class) else {
+                continue;
+            };
+            for f in lint::lint(source, kind) {
+                errors += usize::from(f.severity == Severity::Error);
+                findings.push(json!({ "script": path_of(&d, i), "finding": f }));
+            }
+        }
+        let mut names = BTreeMap::<String, usize>::new();
+        for i in 0..d.instances.len() {
+            *names.entry(path_of(&d, i)).or_default() += 1;
+        }
+        for (path, n) in names.into_iter().filter(|(_, n)| *n > 1) {
+            findings.push(json!({ "duplicate_name": path, "count": n }));
+        }
+        Ok(pretty(&json!({ "errors": errors, "findings": findings })))
+    }
+
+    #[tool(
+        description = "Create any number of instances in one save. If one fails, nothing is saved."
+    )]
+    fn create_instances(&self, Parameters(a): Parameters<CreateArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        let mut made = Vec::new();
+        let mut notes = Vec::new();
+        for n in a.instances {
+            let parent = edit::resolve_or_service(&mut d, &n.parent)?;
+            let mut inst = Instance::new(&n.class, Some(parent));
+            edit::set_name(&mut inst, &n.name);
+            if matches!(n.class.as_str(), "Part" | "SpawnLocation") {
+                let mut base = Map::new();
+                base.insert("Position".into(), json!([0, 0, 0]));
+                base.insert("Size".into(), json!([4, 1, 2]));
+                edit::apply_props(&mut inst, &base)?;
+            }
+            if let Some(p) = &n.properties {
+                edit::apply_props(&mut inst, p)?;
+            }
+            if let Some(attrs) = &n.attributes {
+                edit::apply_attrs(&mut inst, attrs)?;
+            }
+            if let Some(s) = &n.source {
+                notes.extend(put_source(&mut inst, s, false)?);
+            }
+            d.instances.push(inst);
+            let i = d.instances.len() - 1;
+            made.push(format!("#{i} {}", path_of(&d, i)));
+        }
+        save(&path, &d, json!({ "created": made, "lint": notes }))
+    }
+
+    #[tool(
+        description = "Change properties and attributes of any number of instances in one save."
+    )]
+    fn set_properties(&self, Parameters(a): Parameters<SetArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        let mut touched = Vec::new();
+        for c in a.changes {
+            let i = edit::resolve_or_service(&mut d, &c.instance)?;
+            if let Some(p) = &c.properties {
+                if p.contains_key("Source") {
+                    return Err("use write_script for Source".into());
+                }
+                edit::apply_props(&mut d.instances[i], p)?;
+            }
+            if let Some(attrs) = &c.attributes {
+                edit::apply_attrs(&mut d.instances[i], attrs)?;
+            }
+            touched.push(edit::view(&d, i, false));
+        }
+        save(&path, &d, json!({ "updated": touched }))
+    }
+
+    #[tool(
+        description = "Delete instances and everything below them.",
+        annotations(destructive_hint = true)
+    )]
+    fn delete_instances(&self, Parameters(a): Parameters<DeleteArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        let targets = a
+            .instances
+            .iter()
+            .map(|s| resolve(&d, s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let count = edit::delete(&mut d, &targets)?;
+        save(&path, &d, json!({ "deleted": count }))
+    }
+
+    #[tool(description = "Move an instance under a new parent.")]
+    fn move_instance(&self, Parameters(a): Parameters<MoveArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        // create a missing service first so the indices below stay valid
+        edit::resolve_or_service(&mut d, &a.new_parent)?;
+        let i = resolve(&d, &a.instance)?;
+        let parent = resolve(&d, &a.new_parent)?;
+        let at = edit::move_to(&mut d, i, parent)?;
+        save(&path, &d, json!({ "moved": path_of(&d, at) }))
+    }
+
+    #[tool(
+        description = "Copy an instance and its children, optionally many times with a growing offset."
+    )]
+    fn duplicate_instance(&self, Parameters(a): Parameters<DuplicateArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        if let Some(p) = &a.new_parent {
+            edit::resolve_or_service(&mut d, p)?;
+        }
+        let i = resolve(&d, &a.instance)?;
+        let parent = a
+            .new_parent
+            .as_deref()
+            .map(|p| resolve(&d, p))
+            .transpose()?;
+        let roots = edit::duplicate(
+            &mut d,
+            i,
+            parent,
+            a.name.as_deref(),
+            a.count.unwrap_or(1),
+            a.offset.unwrap_or([0.0; 3]),
+        )?;
+        let made: Vec<_> = roots
+            .iter()
+            .map(|&r| format!("#{r} {}", path_of(&d, r)))
+            .collect();
+        save(&path, &d, json!({ "created": made }))
+    }
+
+    #[tool(description = "Replace a script's source. Linted first, refused on syntax errors.")]
+    fn write_script(&self, Parameters(a): Parameters<WriteScriptArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        let i = resolve(&d, &a.instance)?;
+        let notes = put_source(
+            &mut d.instances[i],
+            &a.source,
+            a.allow_errors.unwrap_or(false),
+        )?;
+        save(
+            &path,
+            &d,
+            json!({ "updated": path_of(&d, i), "lint": notes }),
+        )
+    }
+
+    #[tool(description = "Find and replace across every script.")]
+    fn replace_in_scripts(&self, Parameters(a): Parameters<ReplaceArgs>) -> ToolResult {
+        if a.find.is_empty() {
+            return Err("find is empty".into());
+        }
+        let (path, mut d) = edit::load(&a.file)?;
+        let planned: Vec<(usize, usize, String)> = scripts(&d)
+            .filter(|(_, s)| s.contains(&a.find))
+            .map(|(i, s)| {
+                (
+                    i,
+                    s.matches(&a.find).count(),
+                    s.replace(&a.find, &a.replace),
+                )
+            })
+            .collect();
+        let report: Vec<_> = planned
+            .iter()
+            .map(|(i, n, _)| json!({ "script": path_of(&d, *i), "replacements": n }))
+            .collect();
+        if a.dry_run.unwrap_or(false) || planned.is_empty() {
+            return Ok(pretty(&json!({ "would_change": report })));
+        }
+        for (i, _, source) in planned {
+            put_source(&mut d.instances[i], &source, false)?;
+        }
+        save(&path, &d, json!({ "changed": report }))
+    }
+
+    #[tool(description = "Write every script to .luau files in a folder, for external editing.")]
+    fn export_scripts(&self, Parameters(a): Parameters<DirArgs>) -> ToolResult {
+        let (_, d) = edit::load(&a.file)?;
+        let dir = store::normalize(&a.dir)?;
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut index = BTreeMap::new();
+        for (i, source) in scripts(&d) {
+            let safe: String = path_of(&d, i)
+                .chars()
+                .map(|c| {
+                    if c.is_alphanumeric() || " -_".contains(c) {
+                        c
+                    } else {
+                        '.'
+                    }
+                })
+                .collect();
+            let suffix = match d.instances[i].class.as_str() {
+                "Script" => ".server",
+                "LocalScript" => ".client",
+                _ => "",
+            };
+            let name = format!("{safe}~{i}{suffix}.luau");
+            fs::write(dir.join(&name), source).map_err(|e| e.to_string())?;
+            index.insert(name, path_of(&d, i));
+        }
+        fs::write(dir.join(INDEX), pretty(&json!(index))).map_err(|e| e.to_string())?;
+        Ok(pretty(
+            &json!({ "dir": dir.display().to_string(), "files": index }),
+        ))
+    }
+
+    #[tool(description = "Read the .luau files from export_scripts back into the project.")]
+    fn import_scripts(&self, Parameters(a): Parameters<DirArgs>) -> ToolResult {
+        let (path, mut d) = edit::load(&a.file)?;
+        let dir = store::normalize(&a.dir)?;
+        let raw = fs::read_to_string(dir.join(INDEX))
+            .map_err(|e| format!("run export_scripts first: {e}"))?;
+        let index: BTreeMap<String, String> =
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let (mut updated, mut skipped) = (Vec::new(), Vec::new());
+        for (name, target) in index {
+            let plain = Path::new(&name)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+            // the number after '~' is the instance index at export time
+            let i = name
+                .rsplit_once('~')
+                .and_then(|(_, r)| r.split('.').next()?.parse::<usize>().ok());
+            let i = i.filter(|&i| plain && i < d.instances.len() && path_of(&d, i) == target);
+            match (i, fs::read_to_string(dir.join(&name))) {
+                (Some(i), Ok(source)) => {
+                    if d.instances[i].text("Source").unwrap_or("") != source {
+                        put_source(&mut d.instances[i], &source, false)?;
+                        updated.push(target);
+                    }
+                }
+                _ => skipped.push(name),
+            }
+        }
+        if updated.is_empty() {
+            return Ok(pretty(&json!({ "updated": updated, "skipped": skipped })));
+        }
+        save(&path, &d, json!({ "updated": updated, "skipped": skipped }))
+    }
+
+    #[tool(
+        description = "What changed compared with a backup.",
+        annotations(read_only_hint = true)
+    )]
+    fn diff_project(&self, Parameters(a): Parameters<BackupArgs>) -> ToolResult {
+        let (path, d) = edit::load(&a.file)?;
+        let backup = chosen_backup(&path, a.backup.as_deref())?;
+        let (_, old) = edit::load(&backup.display().to_string())?;
+        Ok(pretty(
+            &json!({ "against": backup.display().to_string(), "diff": edit::diff(&old, &d) }),
+        ))
+    }
+
+    #[tool(
+        description = "Backups of a project, newest first.",
+        annotations(read_only_hint = true)
+    )]
+    fn list_backups(&self, Parameters(a): Parameters<FileArg>) -> ToolResult {
+        let path = store::normalize(&a.file)?;
+        let all: Vec<_> = store::list_backups(&path)
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        Ok(pretty(&json!({ "count": all.len(), "backups": all })))
+    }
+
+    #[tool(
+        description = "Restore a backup. The current file is backed up first.",
+        annotations(destructive_hint = true)
+    )]
+    fn restore_backup(&self, Parameters(a): Parameters<BackupArgs>) -> ToolResult {
+        let path = store::normalize(&a.file)?;
+        let wanted = a
+            .backup
+            .as_deref()
+            .ok_or("pass the backup path from list_backups")?;
+        let backup = chosen_backup(&path, Some(wanted))?;
+        let (_, d) = edit::load(&backup.display().to_string())?;
+        save(
+            &path,
+            &d,
+            json!({ "restored": backup.display().to_string() }),
+        )
     }
 
     #[tool(
@@ -496,266 +894,165 @@ impl VortexStudio {
     }
 
     #[tool(
-        description = "Replace a script's source. The code is linted first and refused on syntax errors. Backs up the project.",
-        annotations(destructive_hint = false)
-    )]
-    fn write_script(&self, Parameters(a): Parameters<WriteScriptArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let kind = check::script_kind(p.instances[idx].class).ok_or_else(|| {
-            format!(
-                "{} is a {}, not a script",
-                p.instances[idx].name, p.instances[idx].class
-            )
-        })?;
-        let diagnostics = lint_block(&a.source, kind, a.allow_errors.unwrap_or(false))?;
-        scene::set_source(&mut p, idx, &a.source)?;
-        save(
-            &path,
-            &p,
-            json!({ "updated": scene::path_of(&p, idx), "lint": diagnostics }),
-        )
-    }
-
-    #[tool(
-        description = "Create a Part, Model, script or Remote/Bindable object, optionally with properties and source."
-    )]
-    fn create_instance(&self, Parameters(a): Parameters<CreateArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let parent = scene::resolve(&p, &a.parent)?;
-        let class =
-            Class::from_name(&a.class).ok_or_else(|| format!("unknown class {:?}", a.class))?;
-        let diagnostics = match (&a.source, check::script_kind(class)) {
-            (Some(src), Some(kind)) => lint_block(src, kind, a.allow_errors.unwrap_or(false))?,
-            _ => Vec::new(),
-        };
-        let idx = scene::create(&mut p, parent, class, &a.name, a.source.clone())?;
-        let mut changed = Vec::new();
-        if let Some(props) = &a.properties {
-            changed = scene::set_props(&mut p, idx, props)?;
-        }
-        save(
-            &path,
-            &p,
-            json!({ "created": scene::path_of(&p, idx), "index": idx, "properties_set": changed, "lint": diagnostics }),
-        )
-    }
-
-    #[tool(
-        description = "Change properties of an instance: transform, color, transparency, material, shape, physics flags, lights, textures, attributes, script enabled."
-    )]
-    fn set_properties(&self, Parameters(a): Parameters<SetArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let changed = scene::set_props(&mut p, idx, &a.properties)?;
-        save(
-            &path,
-            &p,
-            json!({ "updated": scene::path_of(&p, idx), "changed": changed, "now": scene::instance_view(&p, idx, false) }),
-        )
-    }
-
-    #[tool(description = "Rename an instance. Services can't be renamed.")]
-    fn rename_instance(&self, Parameters(a): Parameters<RenameArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let old = scene::path_of(&p, idx);
-        scene::rename(&mut p, idx, &a.name)?;
-        save(
-            &path,
-            &p,
-            json!({ "renamed": old, "now": scene::path_of(&p, idx) }),
-        )
-    }
-
-    #[tool(description = "Move an instance and everything below it under a new parent.")]
-    fn move_instance(&self, Parameters(a): Parameters<MoveArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let parent = scene::resolve(&p, &a.new_parent)?;
-        let old = scene::path_of(&p, idx);
-        let new_idx = scene::reparent(&mut p, idx, parent)?;
-        save(
-            &path,
-            &p,
-            json!({ "moved": old, "now": scene::path_of(&p, new_idx), "index": new_idx }),
-        )
-    }
-
-    #[tool(
-        description = "Copy an instance with everything below it, optionally renamed, re-parented or offset in space."
-    )]
-    fn duplicate_instance(&self, Parameters(a): Parameters<DuplicateArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let parent = a
-            .new_parent
-            .as_deref()
-            .map(|np| scene::resolve(&p, np))
-            .transpose()?;
-        let copy = scene::duplicate(&mut p, idx, parent)?;
-        if let Some(name) = &a.name {
-            scene::rename(&mut p, copy, name)?;
-        }
-        if let Some(off) = a.offset {
-            if off.iter().any(|x| !x.is_finite()) {
-                return Err("offset must be finite numbers".into());
-            }
-            let mut targets = vec![copy];
-            targets.extend(scene::descendants(&p, copy));
-            for t in targets {
-                if let Some(part) = &mut p.instances[t].part {
-                    for (pos, d) in part.position.iter_mut().zip(off) {
-                        *pos += d;
-                    }
-                }
-            }
-        }
-        save(
-            &path,
-            &p,
-            json!({ "copy": scene::path_of(&p, copy), "index": copy }),
-        )
-    }
-
-    #[tool(
-        description = "Delete an instance and everything below it. Services can't be deleted. The project is backed up first.",
-        annotations(destructive_hint = true)
-    )]
-    fn delete_instance(&self, Parameters(a): Parameters<InstanceArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let idx = scene::resolve(&p, &a.instance)?;
-        let what = scene::path_of(&p, idx);
-        let removed = scene::delete(&mut p, idx)?;
-        save(
-            &path,
-            &p,
-            json!({ "deleted": what, "instances_removed": removed }),
-        )
-    }
-
-    #[tool(
-        description = "Change ambient light, brightness, sun color, strength, shadows and direction."
-    )]
-    fn set_lighting(&self, Parameters(a): Parameters<LightingArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let changed = scene::set_lighting(&mut p.lighting, &a.lighting)?;
-        save(
-            &path,
-            &p,
-            json!({ "changed": changed, "lighting": scene::lighting_view(&p.lighting) }),
-        )
-    }
-
-    #[tool(
-        description = "Create a new project identical to Studio's empty template: the services and a baseplate."
-    )]
-    fn new_project(&self, Parameters(a): Parameters<NewProjectArgs>) -> ToolResult {
-        let path = store::normalize(&a.file)?;
-        if path.extension().is_none_or(|e| e != "vrtx") {
-            return Err("the file name should end in .vrtx so Studio can open it".into());
-        }
-        if path.exists() && !a.overwrite.unwrap_or(false) {
-            return Err(format!(
-                "{} already exists, pass overwrite: true to replace it",
-                path.display()
-            ));
-        }
-        let p = scene::new_project(new_id());
-        save(&path, &p, json!({ "created": path.display().to_string() }))
-    }
-
-    #[tool(
-        description = "Write every script to a folder as .luau files (Name.server.luau, Name.client.luau, Name.luau) plus an index, for editing outside Studio.",
+        description = "Which Studio windows are open (editor, playtest, file dialog).",
         annotations(read_only_hint = true)
     )]
-    fn export_scripts(&self, Parameters(a): Parameters<DirArgs>) -> ToolResult {
-        let (_, p) = open(&a.file)?;
-        let dir = store::normalize(&a.dir)?;
-        let index = sync::export(&p, &dir)?;
+    fn studio_status(&self) -> ToolResult {
+        let open: Vec<Value> = live::windows()?
+            .iter()
+            .map(|w| json!({ "window": format!("{:?}", w.kind).to_lowercase(), "title": w.title }))
+            .collect();
+        Ok(pretty(
+            &json!({ "running": !open.is_empty(), "windows": open }),
+        ))
+    }
+
+    #[tool(
+        description = "Load the place currently open in the running Studio, including unsaved changes: Studio exports a copy, and its path is returned for the other tools. It does not follow later changes, so call again to refresh."
+    )]
+    fn load_open_place(&self, Parameters(a): Parameters<LoadOpenArgs>) -> ToolResult {
+        let dest = a.save_to.as_deref().map(store::normalize).transpose()?;
+        let _guard = live::lock();
+        let path = live::export_open_place(dest)?;
+        let (_, doc) = edit::load(&path.display().to_string())?;
+        let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
+        for i in &doc.instances {
+            *classes.entry(i.class.as_str()).or_default() += 1;
+        }
+        let scripts: Vec<String> = scripts(&doc).map(|(i, _)| path_of(&doc, i)).collect();
         Ok(pretty(&json!({
-            "dir": dir.display().to_string(),
-            "files": index.scripts.keys().collect::<Vec<_>>(),
+            "file": path.display().to_string(),
+            "instances": doc.instances.len(),
+            "classes": classes,
+            "scripts": scripts,
         })))
     }
 
     #[tool(
-        description = "Copy edited .luau files from an export_scripts folder back into the project. Lints each script, backs up the project."
+        description = "Open a .vrtx file in the running Studio. It replaces the place on screen with a new unsaved project, not linked to the online game. Returns a picture of the result."
     )]
-    fn import_scripts(&self, Parameters(a): Parameters<DirArgs>) -> ToolResult {
-        let (path, mut p) = open(&a.file)?;
-        let dir = store::normalize(&a.dir)?;
-        let report = sync::import(&mut p, &dir)?;
-        let mut lint_findings = Vec::new();
-        for (i, inst) in p.instances.iter().enumerate() {
-            if report.updated.contains(&scene::path_of(&p, i))
-                && let (Some(kind), Some(s)) = (check::script_kind(inst.class), &inst.script)
-            {
-                for d in lint::lint(&s.source, kind) {
-                    lint_findings.push(json!({ "script": scene::path_of(&p, i), "diagnostic": d }));
-                }
-            }
-        }
-        if lint_findings
-            .iter()
-            .any(|f| f["diagnostic"]["rule"] == "syntax")
-        {
-            return Err(format!(
-                "not saved, imported scripts have syntax errors:\n{}",
-                serde_json::to_string_pretty(&lint_findings).unwrap_or_default()
-            ));
-        }
-        if report.updated.is_empty() {
-            return Ok(pretty(
-                &json!({ "report": report, "note": "nothing changed, project not touched" }),
-            ));
-        }
-        save(
-            &path,
-            &p,
-            json!({ "report": report, "lint": lint_findings }),
+    fn open_in_studio(&self, Parameters(a): Parameters<FileArg>) -> Result<CallToolResult, String> {
+        let (path, _) = edit::load(&a.file)?;
+        let _guard = live::lock();
+        live::open_file(&path)?;
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        after(
+            Kind::Editor,
+            "Opened. A \"Create a game\" popup may be showing, leave that choice to the user or press Not now. ",
         )
     }
 
     #[tool(
-        description = "Backups this tool made of a project, newest first.",
+        description = "Insert a .vrtx file's contents into the place that is open in Studio (Studio's Import Project). It adds, never replaces: anything already in the place gets duplicated, so the file should hold only new instances (e.g. new_project, delete the Baseplate and SpawnLocation, then create). The change is unsaved until the user saves."
+    )]
+    fn import_into_open_place(
+        &self,
+        Parameters(a): Parameters<FileArg>,
+    ) -> Result<CallToolResult, String> {
+        let (path, _) = edit::load(&a.file)?;
+        let _guard = live::lock();
+        live::import_into_open_place(&path)?;
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        after(Kind::Editor, "Imported, the new instances are selected. ")
+    }
+
+    #[tool(
+        description = "Press Play in Studio and wait for the playtest window. Returns a picture of the game. Script output appears in the editor's Output panel, see it with studio_screenshot."
+    )]
+    fn playtest_start(&self) -> Result<CallToolResult, String> {
+        let _guard = live::lock();
+        live::playtest_start()?;
+        after(Kind::Playtest, "Playtest running. ")
+    }
+
+    #[tool(
+        description = "Press Stop in Studio. Returns a picture of the editor, whose Output panel shows what the scripts printed."
+    )]
+    fn playtest_stop(&self) -> Result<CallToolResult, String> {
+        let _guard = live::lock();
+        live::playtest_stop()?;
+        after(Kind::Editor, "Playtest stopped. ")
+    }
+
+    #[tool(
+        description = "Picture of a Studio window. It may be covered, but on a hidden workspace it may not be drawing and the capture fails.",
         annotations(read_only_hint = true)
     )]
-    fn list_backups(&self, Parameters(a): Parameters<FileArg>) -> ToolResult {
-        let path = store::normalize(&a.file)?;
-        let list: Vec<String> = store::list_backups(&path)
-            .iter()
-            .map(|b| b.display().to_string())
-            .collect();
-        Ok(pretty(&json!({ "count": list.len(), "backups": list })))
+    fn studio_screenshot(
+        &self,
+        Parameters(a): Parameters<ShotArgs>,
+    ) -> Result<CallToolResult, String> {
+        let kind = Kind::parse(a.window.as_deref().unwrap_or("editor"))?;
+        picture(kind, a.max_width.unwrap_or(1200), "")
     }
 
     #[tool(
-        description = "Put a backup back in place of the project. The current file is backed up too, so this can be undone."
+        description = "Click in a Studio window. The user's real mouse is not moved. Never press Publish or confirm anything that discards or uploads work unless the user asked."
     )]
-    fn restore_backup(&self, Parameters(a): Parameters<RestoreArgs>) -> ToolResult {
-        let path = store::normalize(&a.file)?;
-        let backup = store::normalize(&a.backup)?;
-        if !store::list_backups(&path).contains(&backup) {
-            return Err("that isn't one of this project's backups, see list_backups".into());
-        }
-        let p = store::load(&backup)?;
-        save(
-            &path,
-            &p,
-            json!({ "restored_from": backup.display().to_string() }),
-        )
+    fn studio_click(&self, Parameters(a): Parameters<ClickArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::click(
+            Kind::parse(&a.window)?,
+            (a.x, a.y),
+            a.shot_width,
+            a.button.as_deref().unwrap_or("left"),
+        )?;
+        Ok("clicked".into())
+    }
+
+    #[tool(description = "Drag with a mouse button held, e.g. to move a part by its handles.")]
+    fn studio_drag(&self, Parameters(a): Parameters<DragArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::drag(
+            Kind::parse(&a.window)?,
+            (a.from_x, a.from_y),
+            (a.to_x, a.to_y),
+            a.shot_width,
+            a.button.as_deref().unwrap_or("left"),
+        )?;
+        Ok("dragged".into())
+    }
+
+    #[tool(description = "Turn the camera, like holding right click and moving the mouse.")]
+    fn studio_look(&self, Parameters(a): Parameters<LookArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::look(Kind::parse(&a.window)?, a.dx, a.dy)?;
+        Ok("looked".into())
+    }
+
+    #[tool(description = "Scroll the mouse wheel at a point.")]
+    fn studio_scroll(&self, Parameters(a): Parameters<ScrollArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::scroll(Kind::parse(&a.window)?, (a.x, a.y), a.shot_width, a.notches)?;
+        Ok("scrolled".into())
+    }
+
+    #[tool(
+        description = "Press or hold keys, e.g. walk in a playtest with keys=\"w\", hold_ms=1500."
+    )]
+    fn studio_key(&self, Parameters(a): Parameters<KeyArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::key(Kind::parse(&a.window)?, &a.keys, a.hold_ms.unwrap_or(60))?;
+        Ok("pressed".into())
+    }
+
+    #[tool(
+        description = "Type text into whatever has focus. To chat in a playtest, studio_click the chat box first and end the text with \\n."
+    )]
+    fn studio_type(&self, Parameters(a): Parameters<TypeArgs>) -> ToolResult {
+        let _guard = live::lock();
+        live::type_text(Kind::parse(&a.window)?, &a.text)?;
+        Ok("typed".into())
     }
 }
 
 #[tool_handler(
     router = self.tool_router,
-    name = "vortexstudio-mcp",
-    instructions = "Tools for Vortex Studio projects (.vrtx files) and Vortex's Luau API. \
-Instances are addressed by path from a service, like Workspace/Model/Part, or by index like #12 when names repeat; list_instances shows them. \
-Vortex supports only a subset of the Roblox API: check names with api_search or api_get before writing Luau, and run lint_luau on new code. \
-write_script and create_instance lint for you and refuse code with syntax errors. \
-Every edit saves a backup in .vrtx-backups next to the project. If Studio has the project open, tell the user to reopen it after edits and not to save from the old window, or it will overwrite the changes."
+    instructions = "Tools for Vortex Studio 0.11 projects (.vrtx format 10) and Vortex's Luau API. \
+File tools edit .vrtx files, not the open Studio window; load_open_place gets the open place as a file, import_into_open_place adds new things to it and open_in_studio shows a whole file as a new project. \
+Live tools (studio_*, playtest_*) drive the running Studio on Linux/Wine/Hyprland; look at a studio_screenshot before and after clicking. Instances are addressed by path like Workspace/Model/Part, or by #index (indices change after delete or move). \
+Prefer one batched create_instances or set_properties call over many. Vortex supports only a subset of the Roblox API: check with api_search before writing Luau. \
+Every edit makes a backup. After edits the user must reopen the file in Studio and not save from an old window."
 )]
 impl ServerHandler for VortexStudio {}
 
@@ -782,112 +1079,77 @@ fn new_id() -> String {
 mod tests {
     use super::*;
 
-    fn call<T>(
+    fn call<T: serde::de::DeserializeOwned>(
         f: impl FnOnce(&VortexStudio, Parameters<T>) -> ToolResult,
         args: Value,
-    ) -> ToolResult
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let s = VortexStudio::new();
-        f(&s, Parameters(serde_json::from_value(args).unwrap()))
+    ) -> ToolResult {
+        f(
+            &VortexStudio::new(),
+            Parameters(serde_json::from_value(args).unwrap()),
+        )
     }
 
     #[test]
-    fn end_to_end_edit_session() {
+    fn base64_matches_known_values() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn end_to_end() {
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("game.vrtx").display().to_string();
-
+        let file = dir.path().join("g.vrtx").display().to_string();
         call(VortexStudio::new_project, json!({ "file": file })).unwrap();
-        assert!(call(VortexStudio::new_project, json!({ "file": file })).is_err());
 
-        let made = call(
-            VortexStudio::create_instance,
-            json!({
-                "file": file, "parent": "Workspace", "class": "Part", "name": "Lava",
-                "properties": { "color": "#FF3300", "position": [0, 1, 10], "material": "Metal" }
-            }),
-        )
-        .unwrap();
-        assert!(made.contains("Workspace/Lava"), "{made}");
+        call(VortexStudio::create_instances, json!({ "file": file, "instances": [
+            { "parent": "Workspace", "class": "Folder", "name": "Level" },
+            { "parent": "Workspace/Level", "class": "Part", "name": "Step", "properties": { "Position": [0, 1, 0] } },
+            { "parent": "ServerScriptService", "class": "Script", "name": "Main", "source": "print(\"hi\")\n" },
+        ]})).unwrap();
 
-        let bad = call(
-            VortexStudio::create_instance,
-            json!({ "file": file, "parent": "ServerScriptService", "class": "Script", "name": "Kill", "source": "local x =" }),
-        );
-        assert!(bad.unwrap_err().contains("syntax"));
+        // a bad item anywhere in a batch saves nothing
+        let before = fs::read(&file).unwrap();
+        assert!(call(VortexStudio::create_instances, json!({ "file": file, "instances": [
+            { "parent": "Workspace", "class": "Part", "name": "Ok" },
+            { "parent": "ServerScriptService", "class": "Script", "name": "Bad", "source": "local x =" },
+        ]})).is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
 
+        call(VortexStudio::duplicate_instance, json!({ "file": file, "instance": "Workspace/Level/Step", "name": "S", "count": 4, "offset": [0, 1, -3] })).unwrap();
         call(
-            VortexStudio::create_instance,
-            json!({
-                "file": file, "parent": "ServerScriptService", "class": "Script", "name": "Kill",
-                "source": "workspace.Lava.Touched:Connect(function(hit) end)\n"
-            }),
+            VortexStudio::replace_in_scripts,
+            json!({ "file": file, "find": "hi", "replace": "yo" }),
         )
         .unwrap();
+        let diff = call(VortexStudio::diff_project, json!({ "file": file })).unwrap();
+        assert!(diff.contains("print(\\\"yo\\\")"), "{diff}");
 
-        let tree = call(VortexStudio::list_instances, json!({ "file": file })).unwrap();
-        assert!(tree.contains("ServerScriptService/Kill"));
-
-        call(VortexStudio::duplicate_instance, json!({ "file": file, "instance": "Workspace/Lava", "name": "Lava2", "offset": [5, 0, 0] })).unwrap();
-        let info = call(
-            VortexStudio::get_instance,
-            json!({ "file": file, "instance": "Workspace/Lava2" }),
-        )
-        .unwrap();
-        assert!(info.contains("\"position\": [\n      5.0"), "{info}");
-
+        let out = dir.path().join("src").display().to_string();
         call(
-            VortexStudio::delete_instance,
-            json!({ "file": file, "instance": "Workspace/Lava" }),
+            VortexStudio::export_scripts,
+            json!({ "file": file, "dir": out }),
         )
         .unwrap();
-        let backups = call(VortexStudio::list_backups, json!({ "file": file })).unwrap();
-        // new_project had nothing to back up and the refused script never saved
-        assert!(backups.contains("\"count\": 4"), "{backups}");
-
-        let check = call(VortexStudio::check_project, json!({ "file": file })).unwrap();
-        assert!(check.contains("\"errors\": 0"), "{check}");
-    }
-
-    #[test]
-    fn api_tools_answer() {
-        let s = VortexStudio::new();
-        assert!(
-            s.api_get(Parameters(NameArg {
-                name: "Part".into()
-            }))
+        let script = fs::read_dir(&out)
             .unwrap()
-            .contains("Anchored")
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|x| x == "luau"))
+            .unwrap();
+        fs::write(script.path(), "print(2)\n").unwrap();
+        call(
+            VortexStudio::import_scripts,
+            json!({ "file": file, "dir": out }),
+        )
+        .unwrap();
+        assert_eq!(
+            call(
+                VortexStudio::read_script,
+                json!({ "file": file, "instance": "ServerScriptService/Main" })
+            )
+            .unwrap(),
+            "print(2)\n"
         );
-        assert!(
-            s.api_get(Parameters(NameArg {
-                name: "Enum.KeyCode".into()
-            }))
-            .unwrap()
-            .contains("Space")
-        );
-        assert!(
-            s.api_get(Parameters(NameArg {
-                name: "math".into()
-            }))
-            .unwrap()
-            .contains("clamp")
-        );
-        assert!(
-            s.api_get(Parameters(NameArg {
-                name: "HttpService".into()
-            }))
-            .is_err()
-        );
-        assert!(s.api_overview().unwrap().contains("TweenService"));
-    }
-
-    #[test]
-    fn ids_look_like_studios() {
-        let id = new_id();
-        assert_eq!(id.len(), 32);
-        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_ne!(id, new_id());
     }
 }

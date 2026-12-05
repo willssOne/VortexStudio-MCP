@@ -87,7 +87,7 @@ pub fn save(path: &Path, project: &Project) -> Result<Option<PathBuf>> {
     Ok(backup)
 }
 
-fn backup(path: &Path) -> Result<PathBuf> {
+pub(crate) fn backup(path: &Path) -> Result<PathBuf> {
     let dir = backup_dir(path);
     fs::create_dir_all(&dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let stem = path

@@ -1,11 +1,11 @@
 [package]
 name = "vortexstudio-mcp"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "MCP server for Vortex Studio: read and edit .vrtx projects, Vortex Luau API reference and linter"
 license = "MIT"
-repository = "https://github.com/xRookieFight/VortexStudio-MCP"
+repository = "https://github.com/willssOne/VortexStudio-MCP"
 readme = "README.md"
 keywords = ["mcp", "vortex", "luau", "gamedev", "ai"]
 categories = ["development-tools", "game-development"]

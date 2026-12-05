@@ -3,10 +3,13 @@
 
 pub mod api;
 pub mod check;
+pub mod edit;
 pub mod lint;
+pub mod live;
 pub mod scene;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod store;
 pub mod sync;
+pub mod v10;
 pub mod vrtx;
