@@ -191,8 +191,11 @@ static int fill_dialog(const wchar_t *path) {
         fprintf(stderr, "no file dialog appeared\n");
         return 3;
     }
-    Sleep(300);
-    EnumChildWindows(dlg, find_edit, 0);
+    // a new dialog builds its controls over a few frames
+    for (int i = 0; i < 40 && !name_box; i++) {
+        Sleep(150);
+        EnumChildWindows(dlg, find_edit, 0);
+    }
     if (!name_box) {
         PostMessageW(dlg, WM_COMMAND, IDCANCEL, 0);
         fprintf(stderr, "the dialog has no file name box\n");

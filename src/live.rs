@@ -385,16 +385,61 @@ pub fn type_text(kind: Kind, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Height in rows of the blue highlight behind the selected toolbar tab, from a
+/// binary PPM (P6) picture of the editor.
+fn tab_highlight_rows(ppm: &[u8]) -> Option<usize> {
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 {
+        while ppm.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !ppm.get(at)?.is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(std::str::from_utf8(&ppm[start..at]).ok()?);
+    }
+    let (w, h): (usize, usize) = (fields[1].parse().ok()?, fields[2].parse().ok()?);
+    let pixels = &ppm[at + 1..];
+    // the tabs sit in the top left, Publish (also blue) is at the far right
+    let blue = |y: usize| {
+        (0..w * 2 / 3)
+            .filter(|x| {
+                pixels.get((y * w + x) * 3..(y * w + x) * 3 + 3).is_some_and(|p| {
+                    // also matches the dimmed shade Studio uses on the Welcome tab
+                    let [r, g, b] = [p[0], p[1], p[2]].map(u32::from);
+                    b > 130 && b > r * 3 && b * 10 > g * 17
+                })
+            })
+            .count()
+            > 20
+    };
+    let rows = (0..h.min(100)).skip_while(|&y| !blue(y)).take_while(|&y| blue(y)).count();
+    (rows >= 8).then_some(rows)
+}
+
+/// Window pixels per interface point. Studio can be zoomed with Ctrl and +/-,
+/// so this is measured rather than assumed: the tab highlight is 12 points high.
+fn pixels_per_point(editor: &Window) -> Result<f64> {
+    let file = cache_dir()?.join(format!("measure-{}.ppm", std::process::id()));
+    let mut cmd = Command::new("grim");
+    cmd.args(["-t", "ppm", "-s", "1", "-T", &editor.id]).arg(&file);
+    let measured = run(cmd, Duration::from_secs(8))
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|_| tab_highlight_rows(&fs::read(&file).ok()?));
+    let _ = fs::remove_file(&file);
+    measured.map(|rows| rows as f64 / 12.0).ok_or_else(|| {
+        "couldn't measure Studio's interface. The editor window has to be in view, with the toolbar visible.".into()
+    })
+}
+
 /// Clicks a fixed place in the editor's interface.
 fn press(point: (f64, f64)) -> Result<()> {
     let editor = find(Kind::Editor)?;
-    let scale = f64::from(client_size(Kind::Editor)?.0) / editor.width;
-    click(
-        Kind::Editor,
-        (point.0 * scale, point.1 * scale),
-        None,
-        "left",
-    )?;
+    let scale = pixels_per_point(&editor)?;
+    click(Kind::Editor, (point.0 * scale, point.1 * scale), None, "left")?;
     sleep(Duration::from_millis(700));
     Ok(())
 }
@@ -521,6 +566,19 @@ mod tests {
         ]);
         let kinds: Vec<_> = parse_windows(&json).iter().map(|w| w.kind).collect();
         assert_eq!(kinds, [Kind::Editor, Kind::Playtest, Kind::Dialog]);
+    }
+
+    #[test]
+    fn measures_the_tab_highlight() {
+        let (w, h) = (90, 40);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h {
+            for x in 0..w {
+                let tab = (6..30).contains(&y) && x < 40;
+                ppm.extend(if tab { [47, 111, 224] } else { [30, 30, 34] });
+            }
+        }
+        assert_eq!(tab_highlight_rows(&ppm), Some(24));
     }
 
     #[test]

@@ -46,9 +46,10 @@ Tested with Studio 0.11.0, Wine 11 (Wayland driver), Hyprland 0.57 at 2x scale.
 How it behaves:
 
 * Input goes through Wine's own input queue, so your real mouse and keyboard focus are left alone. Don't use Studio at the same moment.
-* The buttons it presses (Play, Stop, Export a Copy, Import Project, Welcome tab) are at fixed positions in Studio 0.11's interface. A Studio update that moves them will break those tools.
+* The buttons it presses (Play, Stop, Export a Copy, Import Project, Welcome tab) are at fixed positions in Studio 0.11's interface, scaled to its current zoom. A Studio update that moves them will break those tools.
 * A window on a hidden workspace may not be drawn at all, so a screenshot of it fails until it is in view.
 * Studio has no plugin API, so `load_open_place` is a snapshot made with Export a Copy; call it again to refresh.
+* Import Project puts parts in front of the editor camera, not at their saved positions (they keep their positions relative to each other). Scripts should measure from a part, not use fixed coordinates.
 * `import_into_open_place` only adds. Editing or deleting something already in an online game still has to be done in Studio.
 
 ## Install
