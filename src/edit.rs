@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value as Json, json};
 
 use crate::scene::{euler_deg_to_quat, quat_to_euler_deg};
-use crate::v10::{self, Doc, Instance, Value, set};
+use crate::v10::{self, Doc, Instance, UDim, Value, set};
 use crate::{api, store};
 
 type Result<T> = std::result::Result<T, String>;
@@ -264,6 +264,10 @@ fn enum_of(property: &str) -> Option<&'static str> {
         "Material" => "Material",
         "Shape" => "PartType",
         "Face" => "NormalId",
+        "TextXAlignment" => "TextXAlignment",
+        "TextYAlignment" => "TextYAlignment",
+        "AutomaticSize" => "AutomaticSize",
+        "Font" => "Font",
         p if p.ends_with("Surface") => "SurfaceType",
         _ => return None,
     })
@@ -278,8 +282,87 @@ fn number(n: f64) -> Value {
     }
 }
 
+fn numbers<const N: usize>(v: &Json) -> Result<[f32; N]> {
+    let a: Option<Vec<f64>> = v
+        .as_array()
+        .filter(|a| a.len() == N)
+        .and_then(|a| a.iter().map(Json::as_f64).collect());
+    let a = a.ok_or_else(|| format!("expected {N} numbers, got {v}"))?;
+    Ok(std::array::from_fn(|i| a[i] as f32))
+}
+
+fn udim(scale: f32, offset: f32) -> UDim {
+    UDim {
+        scale,
+        offset: offset.round() as i64,
+    }
+}
+
+fn udim2(v: &Json) -> Result<Value> {
+    let [sx, ox, sy, oy] = numbers(v)?;
+    Ok(Value::UDim2([udim(sx, ox), udim(sy, oy)]))
+}
+
+/// Classes whose Position and Size are screen coordinates, not studs.
+pub fn is_gui_object(class: &str) -> bool {
+    matches!(
+        class,
+        "Frame"
+            | "TextLabel"
+            | "TextButton"
+            | "TextBox"
+            | "ImageLabel"
+            | "ImageButton"
+            | "ScrollingFrame"
+            | "CanvasGroup"
+            | "BillboardGui"
+    )
+}
+
+/// The value types that only exist on interface instances.
+fn gui_value(class: &str, name: &str, v: &Json) -> Option<Result<Value>> {
+    if !v.is_array() {
+        return None;
+    }
+    Some(match name {
+        "Position" | "Size" if is_gui_object(class) => udim2(v),
+        "CanvasSize" | "CellSize" | "CellPadding" => udim2(v),
+        "AnchorPoint" => numbers(v).map(Value::Vector2),
+        "CornerRadius" | "Padding" | "PaddingTop" | "PaddingBottom" | "PaddingLeft"
+        | "PaddingRight" => numbers(v).map(|[s, o]| Value::UDim(udim(s, o))),
+        _ => return None,
+    })
+}
+
+/// Uploaded assets are stored as paths: `Image = 8511` is `/texture/8511`.
+fn asset_path(name: &str, v: &Json) -> Option<String> {
+    let folder = match name {
+        "Image" | "HoverImage" | "PressedImage" | "Texture" => "texture",
+        "MeshId" => "mesh",
+        _ => return None,
+    };
+    let id = match v {
+        Json::Number(n) => n.as_u64()?,
+        Json::String(s) => s.parse().ok()?,
+        _ => return None,
+    };
+    Some(format!("/{folder}/{id}"))
+}
+
 fn convert(name: &str, v: &Json, old: Option<&Value>) -> Result<Value> {
+    if let Some(path) = asset_path(name, v) {
+        return Ok(text(&path));
+    }
     if let Some(obj) = v.as_object() {
+        if let Some(x) = obj.get("udim2") {
+            return udim2(x);
+        }
+        if let Some(x) = obj.get("udim") {
+            return numbers(x).map(|[s, o]| Value::UDim(udim(s, o)));
+        }
+        if let Some(x) = obj.get("vector2") {
+            return numbers(x).map(Value::Vector2);
+        }
         if let Some(x) = obj.get("vector3") {
             return Ok(Value::Vector3(triple(x)?));
         }
@@ -294,7 +377,7 @@ fn convert(name: &str, v: &Json, old: Option<&Value>) -> Result<Value> {
             return enum_value(kind, item);
         }
         return Err(format!(
-            "{name}: use {{\"vector3\": ..}}, {{\"color\": ..}} or {{\"enum\": \"Type.Item\"}}"
+            "{name}: use {{\"vector3\": ..}}, {{\"vector2\": ..}}, {{\"udim\": ..}}, {{\"udim2\": ..}}, {{\"color\": ..}} or {{\"enum\": \"Type.Item\"}}"
         ));
     }
     let is_color =
@@ -319,8 +402,13 @@ fn convert(name: &str, v: &Json, old: Option<&Value>) -> Result<Value> {
 /// and `Rotation` (degrees) edit the CFrame, null removes a property.
 pub fn apply_props(inst: &mut Instance, props: &Map<String, Json>) -> Result<()> {
     for (name, v) in props {
+        if let Some(value) = gui_value(&inst.class, name, v) {
+            set(&mut inst.props, name, Some(value?));
+            continue;
+        }
         match name.as_str() {
-            "Position" | "Rotation" => {
+            // on an interface object these are plain properties, not the CFrame
+            "Position" | "Rotation" if !is_gui_object(&inst.class) => {
                 let (mut pos, mut rot) = match inst.prop("CFrame") {
                     Some(Value::CFrame { pos, rot }) => (*pos, *rot),
                     _ => ([0.0; 3], None),
@@ -374,6 +462,11 @@ pub fn value_json(v: &Value) -> Json {
         Value::Num(n) => json!(n),
         Value::Str { text, .. } => json!(text),
         Value::Vector3(v) => json!(v),
+        Value::Vector2(v) => json!({ "vector2": v }),
+        Value::UDim(d) => json!({ "udim": [d.scale as f64, d.offset as f64] }),
+        Value::UDim2([x, y]) => {
+            json!({ "udim2": [x.scale as f64, x.offset as f64, y.scale as f64, y.offset as f64] })
+        }
         Value::CFrame { pos, rot } => {
             json!({ "position": pos, "rotation": rot.map_or([0.0; 3], quat_to_euler_deg) })
         }
@@ -521,6 +614,35 @@ mod tests {
         resolve(&d, "ReplicatedStorage/Stairs/Step").unwrap();
         let gone = resolve(&d, "Workspace/Copy1").unwrap();
         assert_eq!(delete(&mut d, &[gone]).unwrap(), 2);
+        let back = v10::decode(&v10::encode(&d).unwrap()).unwrap();
+        assert_eq!(back.instances, d.instances);
+    }
+
+    #[test]
+    fn asset_ids_become_paths() {
+        assert_eq!(asset_path("Image", &json!(8511)).as_deref(), Some("/texture/8511"));
+        assert_eq!(asset_path("MeshId", &json!("12")).as_deref(), Some("/mesh/12"));
+        assert_eq!(asset_path("Image", &json!("/texture/8511")), None);
+        assert_eq!(asset_path("Size", &json!(1)), None);
+    }
+
+    #[test]
+    fn interface_values() {
+        let mut f = Instance::new("Frame", None);
+        apply_props(
+            &mut f,
+            &props(json!({"Position": [0.5, -22, 0, 7], "Size": [1, 0, 0, 40], "AnchorPoint": [0.5, 1], "Rotation": 15})),
+        )
+        .unwrap();
+        assert!(matches!(f.prop("Position"), Some(Value::UDim2([x, _])) if x.offset == -22));
+        assert!(matches!(f.prop("Rotation"), Some(Value::Int(15))));
+        assert!(f.prop("CFrame").is_none());
+        let mut c = Instance::new("UICorner", None);
+        apply_props(&mut c, &props(json!({"CornerRadius": [0, 8]}))).unwrap();
+        let d = Doc {
+            strings: Vec::new(),
+            instances: vec![f, c],
+        };
         let back = v10::decode(&v10::encode(&d).unwrap()).unwrap();
         assert_eq!(back.instances, d.instances);
     }

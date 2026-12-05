@@ -25,6 +25,8 @@ An [MCP](https://modelcontextprotocol.io) server that lets AI assistants work on
 * `export_scripts` and `import_scripts` move all scripts to a folder of `.luau` files and back.
 * `diff_project`, `list_backups` and `restore_backup` show and undo changes.
 
+Interfaces can be built and edited too (`ScreenGui`, `Frame`, `TextLabel`, `TextButton`, `UICorner` and so on): on interface objects `Position` and `Size` are `[scaleX, offsetX, scaleY, offsetY]`.
+
 Every edit backs the project up into `.vrtx-backups/` next to it, writes atomically and reads the new bytes back before replacing the file. A file with a value type this reader doesn't know is refused, not guessed at.
 
 **Drive the running Studio** (Linux only, see below)

@@ -135,7 +135,10 @@ pub struct NewInstance {
     pub class: String,
     pub name: String,
     /// e.g. {"Position": [0,1,0], "Rotation": [0,45,0], "Size": [4,1,4], "Color": "#FF8800",
-    /// "Material": "Wood", "Shape": "Ball", "Anchored": true, "Transparency": 0.5}
+    /// "Material": "Wood", "Shape": "Ball", "Anchored": true, "Transparency": 0.5}.
+    /// Interface objects (under a ScreenGui in StarterGui): Position and Size are
+    /// [xScale, xOffset, yScale, yOffset], AnchorPoint [x, y], CornerRadius [scale, offset],
+    /// BackgroundColor3, TextColor3, Text, TextSize, TextXAlignment "Left", Visible, ZIndex.
     pub properties: Option<Map<String, Value>>,
     pub attributes: Option<Map<String, Value>>,
     /// Script classes only.

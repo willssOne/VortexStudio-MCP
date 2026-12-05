@@ -10,8 +10,9 @@
 //!           varint n, n * (name:str, value)     properties
 //!           varint n, n * (name:str, value)     attributes
 //! value:    0 false | 1 true | 2 zigzag varint | 3 f64 | 4 inline string
-//!           5 table string | 6 vector3 | 8 position + quaternion
-//!           9 position | 10 rgb | 14 enum (type:str, item:str)
+//!           5 table string | 6 vector3 | 7 vector2 | 8 position + quaternion
+//!           9 position | 10 rgb | 11 udim (scale, zigzag offset)
+//!           12 udim2 (udim x, udim y) | 14 enum (type:str, item:str)
 //! ```
 //!
 //! `str` is a varint index into the table, floats are f32 unless said.
@@ -34,6 +35,9 @@ pub enum Value {
         shared: bool,
     },
     Vector3([f32; 3]),
+    Vector2([f32; 2]),
+    UDim(UDim),
+    UDim2([UDim; 2]),
     /// Quaternion x, y, z, w. None is the identity.
     CFrame {
         pos: [f32; 3],
@@ -44,6 +48,12 @@ pub enum Value {
         kind: String,
         item: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UDim {
+    pub scale: f32,
+    pub offset: i64,
 }
 
 pub type Fields = Vec<(String, Value)>;
@@ -191,6 +201,15 @@ impl Reader<'_> {
         Ok(out)
     }
 
+    fn udim(&mut self) -> Result<UDim> {
+        let [scale] = self.floats()?;
+        let z = self.varint()?;
+        Ok(UDim {
+            scale,
+            offset: (z >> 1) as i64 ^ -((z & 1) as i64),
+        })
+    }
+
     fn value(&mut self) -> Result<Value> {
         let at = self.pos;
         Ok(match self.take(1)?[0] {
@@ -210,6 +229,9 @@ impl Reader<'_> {
                 shared: true,
             },
             6 => Value::Vector3(self.floats()?),
+            7 => Value::Vector2(self.floats()?),
+            11 => Value::UDim(self.udim()?),
+            12 => Value::UDim2([self.udim()?, self.udim()?]),
             8 => Value::CFrame {
                 pos: self.floats()?,
                 rot: Some(self.floats()?),
@@ -314,6 +336,11 @@ impl Writer {
         }
     }
 
+    fn udim(&mut self, v: UDim) {
+        self.floats(&[v.scale]);
+        self.num(((v.offset << 1) ^ (v.offset >> 63)) as u64);
+    }
+
     fn value(&mut self, v: &Value) {
         match v {
             Value::Bool(b) => self.out.push(u8::from(*b)),
@@ -351,6 +378,19 @@ impl Writer {
             Value::Color(c) => {
                 self.out.push(10);
                 self.floats(c);
+            }
+            Value::Vector2(v) => {
+                self.out.push(7);
+                self.floats(v);
+            }
+            Value::UDim(d) => {
+                self.out.push(11);
+                self.udim(*d);
+            }
+            Value::UDim2([x, y]) => {
+                self.out.push(12);
+                self.udim(*x);
+                self.udim(*y);
             }
             Value::Enum { kind, item } => {
                 self.out.push(14);
