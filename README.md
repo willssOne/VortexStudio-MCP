@@ -37,6 +37,13 @@ Every edit backs the project up into `.vrtx-backups/` next to it, writes atomica
 * `studio_screenshot` returns a picture of the editor, the playtest or a file dialog. Script output is in the editor's Output panel.
 * `studio_status`, `studio_click`, `studio_drag`, `studio_look`, `studio_scroll`, `studio_key`, `studio_type` to play the game and use the interface.
 
+**Account assets** (Linux only)
+
+* `list_assets` shows the images, models or sounds on your account with their ids.
+* `upload_image` and `upload_model` upload new ones and return the id to use in `ImageLabel.Image`, `Decal.Texture` or `MeshPart.MeshId`. The file tools take the plain number and store it the way Studio does (`/texture/<id>`, `/mesh/<id>`; the mesh form hasn't been checked in Studio yet).
+
+They use the same API as create.playvortex.io, with your login from the **Zen** browser: only the `session_token` cookie of playvortex.io is read (with `sqlite3`), passed to `curl` on stdin and sent only to `https://playvortex.io`. `VORTEX_COOKIES_DB` can point at another Firefox-style `cookies.sqlite`. Sounds can't be uploaded here because that costs Volts.
+
 ### Requirements for driving Studio
 
 * Vortex Studio running under **Wine** on **Hyprland**, with the default `Z:` drive.

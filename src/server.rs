@@ -18,6 +18,7 @@ use crate::lint::{self, ScriptKind, Severity};
 use crate::live::{self, Kind};
 use crate::store;
 use crate::v10::{Doc, Instance, Value as Prop, set};
+use crate::web;
 
 type ToolResult = Result<String, String>;
 
@@ -346,6 +347,26 @@ pub struct TypeArgs {
     pub window: String,
     /// Typed into whatever has focus. "\n" presses Enter.
     pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AssetListArgs {
+    /// "images", "models" or "sounds".
+    pub kind: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UploadImageArgs {
+    /// A .png, .jpg or .webp file of at most 5 MB. Its file name becomes the asset's name.
+    pub file: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct UploadModelArgs {
+    /// A .glb, .obj or .fbx file: static, at most 20 MB and 20,000 triangles.
+    pub file: String,
+    /// The texture image of an .obj or .fbx model.
+    pub texture: Option<String>,
 }
 
 fn base64(data: &[u8]) -> String {
@@ -941,7 +962,7 @@ impl VortexStudio {
         std::thread::sleep(std::time::Duration::from_secs(5));
         after(
             Kind::Editor,
-            "Opened. A \"Create a game\" popup may be showing, leave that choice to the user or press Not now. ",
+            "Check the picture: Studio may be asking about unsaved changes (ask the user before answering) or showing \"Create a game\" (their choice, or press Not now). ",
         )
     }
 
@@ -957,6 +978,38 @@ impl VortexStudio {
         live::import_into_open_place(&path)?;
         std::thread::sleep(std::time::Duration::from_secs(3));
         after(Kind::Editor, "Imported, the new instances are selected. ")
+    }
+
+    #[tool(
+        description = "List the images, models or sounds on the user's Vortex account, with their asset ids. Uses the login of the Zen browser.",
+        annotations(read_only_hint = true)
+    )]
+    fn list_assets(&self, Parameters(a): Parameters<AssetListArgs>) -> ToolResult {
+        Ok(pretty(&web::request(web::list_path(&a.kind)?, &[])?))
+    }
+
+    #[tool(
+        description = "Upload an image to the user's Vortex account and return the reply with its asset id, for ImageLabel.Image, Decal.Texture and so on. Set properties to the number; it is stored as Studio expects. Accounts hold at most 50 images. Upload only what the user asked for."
+    )]
+    fn upload_image(&self, Parameters(a): Parameters<UploadImageArgs>) -> ToolResult {
+        let file = store::normalize(&a.file)?;
+        web::check_upload(&file, &["png", "jpg", "jpeg", "webp"], 5)?;
+        Ok(pretty(&web::request("/api/creator/assets/image", &[("file", &file)])?))
+    }
+
+    #[tool(
+        description = "Upload a 3D model to the user's Vortex account and return the reply with its asset id, for MeshPart.MeshId. Upload only what the user asked for."
+    )]
+    fn upload_model(&self, Parameters(a): Parameters<UploadModelArgs>) -> ToolResult {
+        let file = store::normalize(&a.file)?;
+        web::check_upload(&file, &["glb", "obj", "fbx"], 20)?;
+        let texture = a.texture.as_deref().map(store::normalize).transpose()?;
+        let mut files: Vec<(&str, &Path)> = vec![("file", &file)];
+        if let Some(texture) = &texture {
+            web::check_upload(texture, &["png", "jpg", "jpeg"], 5)?;
+            files.push(("texture", texture));
+        }
+        Ok(pretty(&web::request("/api/creator/assets/mesh", &files)?))
     }
 
     #[tool(

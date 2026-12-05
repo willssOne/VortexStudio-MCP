@@ -13,3 +13,4 @@ pub mod store;
 pub mod sync;
 pub mod v10;
 pub mod vrtx;
+pub mod web;
